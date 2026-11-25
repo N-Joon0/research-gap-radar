@@ -9,7 +9,11 @@ papers_inbox/*
 !papers_inbox/.gitkeep
 
 # --- Personal research data and notes ---
-data/private/
+# "data/private/*" (not the directory) so that single files can be re-included below.
+data/private/*
+# Hash of the frozen pre-registration: reveals no content, and its commit time is the public proof
+# that the experiment design was fixed before any experiment ran.
+!data/private/pre_registration.sha256
 my_context.md
 config.yaml
 interests.yaml

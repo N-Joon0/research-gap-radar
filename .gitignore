@@ -15,6 +15,8 @@ data/private/*
 # that the experiment design was fixed before any experiment ran.
 !data/private/pre_registration.sha256
 my_context.md
+# Output of runs against the public sample (reports, call log, state); sample_cache.json IS committed.
+data/sample/out/
 config.yaml
 interests.yaml
 vault/

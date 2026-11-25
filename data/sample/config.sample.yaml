@@ -1,0 +1,42 @@
+# Self-contained demo configuration: public sample data, answers replayed from sample_cache.json.
+# Relative paths are resolved against this file's directory (data/sample/).
+# Replay:  gap-radar --config data/sample/config.sample.yaml --replay gap --dataset sample
+
+paths:
+  papers_inbox: out/papers_inbox
+  obsidian_vault: null
+  corpus_path: sample_corpus.jsonl
+  state_path: out/state.json
+  cache_path: sample_cache.json          # live runs against the sample inputs (re)build the replay cache
+  call_log_path: out/llm_calls.jsonl
+  fulltext_dir: out/fulltext
+  interests_path: ../../interests.example.yaml
+  context_path: sample_my_context.md
+  reports_dir: out/reports
+  http_cache_path: out/http_cache.json
+  replay_cache_path: sample_cache.json
+
+network:
+  contact_email: null
+  min_interval_seconds: 1.5
+  max_retries: 3
+
+ingest:
+  fallback_chars: 40000
+
+# Keep model, temperature and prompt_version identical to the recorded cache: they are part of the cache key.
+llm:
+  provider: gemini
+  model: gemini-3.6-flash
+  timeout_seconds: 120
+  temperature: 0.0
+  prompt_version: "1"
+  daily_call_limit: 10
+
+queue:
+  cooldown_days: 3
+  later_days: 14
+
+adapters:
+  obsidian: false
+  arxiv_recommend: false

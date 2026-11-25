@@ -83,7 +83,8 @@ def build_prompt(interests: Interests, *, title: str, source_label: str, text: s
 _FENCE = re.compile(r"^```(?:json)?\s*|\s*```$", re.IGNORECASE)
 
 
-def parse_response(text: str) -> dict[str, Any]:
+def load_json_object(text: str) -> dict[str, Any]:
+    """Parse a model answer into a JSON object (tolerates code fences and surrounding prose)."""
     body = _FENCE.sub("", text.strip()).strip()
     try:
         data = json.loads(body)
@@ -95,10 +96,16 @@ def parse_response(text: str) -> dict[str, Any]:
             data = json.loads(body[start : end + 1])
         except json.JSONDecodeError as exc:
             raise ExtractionError(f"invalid JSON in the model answer: {exc}") from exc
-    if not isinstance(data, dict) or not isinstance(data.get("fields", {}), dict):
+    if not isinstance(data, dict):
+        raise ExtractionError("the model answer must be a JSON object")
+    return data
+
+
+def parse_response(text: str) -> dict[str, Any]:
+    data = load_json_object(text)
+    if not isinstance(data.get("fields", {}), dict):
         raise ExtractionError("answer must be an object with a 'fields' object")
-    limitations = data.get("limitations", [])
-    if not isinstance(limitations, list):
+    if not isinstance(data.get("limitations", []), list):
         raise ExtractionError("'limitations' must be an array")
     return data
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import os
 import unicodedata
+from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from typing import Any, Callable, Protocol
 
@@ -105,7 +106,25 @@ class ResponseCache:
 class Backend(Protocol):
     def __call__(
         self, *, prompt: str, system: str | None, model: str, temperature: float, json_mode: bool
-    ) -> str: ...
+    ) -> "str | Completion": ...
+
+
+@dataclass(frozen=True)
+class Usage:
+    """Token counts from the provider's response metadata (None = not reported)."""
+
+    input_tokens: int | None = None
+    output_tokens: int | None = None
+    thinking_tokens: int | None = None
+
+    def to_dict(self) -> dict[str, int]:
+        return {k: v for k, v in asdict(self).items() if v is not None}
+
+
+@dataclass(frozen=True)
+class Completion:
+    text: str
+    usage: Usage = field(default_factory=Usage)
 
 
 class GeminiBackend:
@@ -136,7 +155,7 @@ class GeminiBackend:
 
     def __call__(
         self, *, prompt: str, system: str | None, model: str, temperature: float, json_mode: bool
-    ) -> str:
+    ) -> Completion:
         from google.genai import types
 
         client = self._get_client()
@@ -146,7 +165,13 @@ class GeminiBackend:
             response_mime_type="application/json" if json_mode else None,
         )
         response = client.models.generate_content(model=model, contents=prompt, config=config)
-        return response.text or ""
+        meta = getattr(response, "usage_metadata", None)
+        usage = Usage(
+            input_tokens=getattr(meta, "prompt_token_count", None),
+            output_tokens=getattr(meta, "candidates_token_count", None),
+            thinking_tokens=getattr(meta, "thoughts_token_count", None),
+        )
+        return Completion(text=response.text or "", usage=usage)
 
 
 # ---------------------------------------------------------------------------
@@ -202,7 +227,7 @@ class LLMClient:
         self._check_daily_limit()
         backend = self._backend or GeminiBackend(timeout_seconds=self.config.timeout_seconds)
         try:
-            text = backend(
+            result = backend(
                 prompt=normalize_prompt(prompt),
                 system=normalize_prompt(system) if system else None,
                 model=self.config.model,
@@ -215,21 +240,23 @@ class LLMClient:
                 raise
             raise LLMError(f"Model call failed: {exc}") from exc
 
+        completion = result if isinstance(result, Completion) else Completion(text=result or "")
+        text = completion.text
         if not text or not text.strip():
-            self._log_call(key, prompt, status="error", error="empty response")
+            self._log_call(key, prompt, status="error", error="empty response", usage=completion.usage)
             raise LLMError("Model returned an empty response")
 
-        self._cache.put(
-            key,
-            {
-                "response": text,
-                "model": self.config.model,
-                "temperature": float(temp),
-                "prompt_version": str(version),
-                "json_mode": bool(json_mode),
-            },
-        )
-        self._log_call(key, prompt, status="ok")
+        entry = {
+            "response": text,
+            "model": self.config.model,
+            "temperature": float(temp),
+            "prompt_version": str(version),
+            "json_mode": bool(json_mode),
+        }
+        if completion.usage.to_dict():
+            entry["usage"] = completion.usage.to_dict()
+        self._cache.put(key, entry)
+        self._log_call(key, prompt, status="ok", usage=completion.usage)
         return text
 
     # -- daily limit / call log ------------------------------------------------
@@ -247,7 +274,15 @@ class LLMClient:
                 "or wait until tomorrow; cached responses are still free."
             )
 
-    def _log_call(self, key: str, prompt: str, *, status: str, error: str | None = None) -> None:
+    def _log_call(
+        self,
+        key: str,
+        prompt: str,
+        *,
+        status: str,
+        error: str | None = None,
+        usage: Usage | None = None,
+    ) -> None:
         now = self._now()
         record: dict[str, Any] = {
             "timestamp": now.isoformat(timespec="seconds"),
@@ -257,6 +292,42 @@ class LLMClient:
             "prompt_chars": len(prompt),
             "status": status,
         }
+        if usage is not None:
+            record.update(usage.to_dict())
         if error:
             record["error"] = error
         append_jsonl(self.config.call_log_path, record)
+
+
+# ---------------------------------------------------------------------------
+# Usage summary (for cost reporting)
+# ---------------------------------------------------------------------------
+
+
+def summarize_calls(
+    log_path: str | os.PathLike[str], *, date: str | None = None, model: str | None = None
+) -> dict[str, Any]:
+    """Totals over the call log. Older entries without token counts are counted in
+    `calls_without_usage` so the totals are not mistaken for complete."""
+    totals = {
+        "calls_ok": 0, "calls_error": 0, "calls_without_usage": 0,
+        "input_tokens": 0, "output_tokens": 0, "thinking_tokens": 0,
+    }
+    for rec in read_jsonl(log_path):
+        if (date and rec.get("date") != date) or (model and rec.get("model") != model):
+            continue
+        if rec.get("status") != "ok":
+            totals["calls_error"] += 1
+            continue
+        totals["calls_ok"] += 1
+        if "input_tokens" not in rec:
+            totals["calls_without_usage"] += 1
+        for name in ("input_tokens", "output_tokens", "thinking_tokens"):
+            totals[name] += int(rec.get(name) or 0)
+    return totals
+
+
+def estimate_cost(totals: dict[str, Any], *, input_per_million: float, output_per_million: float) -> float:
+    """Thinking tokens are billed as output. Prices are supplied by the caller (they change)."""
+    out = totals["output_tokens"] + totals["thinking_tokens"]
+    return (totals["input_tokens"] * input_per_million + out * output_per_million) / 1_000_000

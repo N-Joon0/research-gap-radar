@@ -42,6 +42,8 @@ class Config:
     adapters: dict[str, bool] = field(default_factory=dict)
     fulltext_dir: Path | None = None
     interests_path: Path | None = None
+    reports_dir: Path | None = None
+    context_path: Path | None = None
     http_cache_path: Path | None = None
     contact_email: str | None = None
     min_interval_seconds: float = 1.5
@@ -116,6 +118,8 @@ def load_config(path: str | os.PathLike[str] | None = None) -> Config:
         fulltext_dir=_optional_path(paths, "fulltext_dir", base_dir)
         or (base_dir / "data/private/fulltext"),
         interests_path=_optional_path(paths, "interests_path", base_dir) or (base_dir / "interests.yaml"),
+        reports_dir=_optional_path(paths, "reports_dir", base_dir) or (base_dir / "data/private/reports"),
+        context_path=_optional_path(paths, "context_path", base_dir) or (base_dir / "my_context.md"),
         http_cache_path=_optional_path(paths, "http_cache_path", base_dir)
         or (base_dir / "data/private/http_cache.json"),
         contact_email=email or None,

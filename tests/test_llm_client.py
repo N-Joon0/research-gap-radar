@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from datetime import datetime
 from pathlib import Path
 
@@ -10,10 +11,14 @@ import pytest
 from gap_radar.config import Config
 from gap_radar.llm_client import (
     CacheMissError,
+    Completion,
     DailyLimitExceededError,
     LLMClient,
     LLMError,
+    Usage,
+    estimate_cost,
     make_cache_key,
+    summarize_calls,
 )
 from gap_radar.storage import read_jsonl
 
@@ -146,3 +151,39 @@ def test_empty_response_is_not_cached(tmp_path):
     replay = LLMClient(config, replay=True, backend=ForbiddenBackend())
     with pytest.raises(CacheMissError):
         replay.generate("q")
+
+
+class UsageBackend:
+    def __init__(self, usage):
+        self.usage = usage
+
+    def __call__(self, **kwargs):
+        return Completion(text="answer", usage=self.usage)
+
+
+def test_token_usage_is_logged_cached_and_summarized(tmp_path):
+    config = make_config(tmp_path)
+    client = LLMClient(config, backend=UsageBackend(Usage(input_tokens=1000, output_tokens=200, thinking_tokens=300)))
+    client.generate("q1")
+    client.generate("q1")  # cache hit: no new log entry
+    client.generate("q2")
+
+    log = read_jsonl(config.call_log_path)
+    assert len(log) == 2
+    assert (log[0]["input_tokens"], log[0]["output_tokens"], log[0]["thinking_tokens"]) == (1000, 200, 300)
+    entry = next(iter(json.loads(config.cache_path.read_text())["entries"].values()))
+    assert entry["usage"] == {"input_tokens": 1000, "output_tokens": 200, "thinking_tokens": 300}
+
+    totals = summarize_calls(config.call_log_path)
+    assert totals["calls_ok"] == 2 and totals["input_tokens"] == 2000 and totals["thinking_tokens"] == 600
+    assert totals["calls_without_usage"] == 0
+    # thinking tokens are billed as output: (2000*1 + (400+600)*4) / 1e6
+    assert estimate_cost(totals, input_per_million=1.0, output_per_million=4.0) == pytest.approx(0.006)
+
+
+def test_backend_without_usage_is_counted_as_incomplete(tmp_path):
+    config = make_config(tmp_path)
+    LLMClient(config, backend=FakeBackend()).generate("q")  # plain-string backend
+    log = read_jsonl(config.call_log_path)[0]
+    assert "input_tokens" not in log
+    assert summarize_calls(config.call_log_path)["calls_without_usage"] == 1

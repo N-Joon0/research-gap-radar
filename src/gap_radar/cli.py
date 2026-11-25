@@ -21,6 +21,14 @@ from .analyze import (
     run_novelty,
 )
 from .config import Config, ConfigError, load_config, load_dotenv, load_interests
+from .eval_runner import (
+    EvalError,
+    build_pool,
+    parse_held_out,
+    render_eval_report,
+    run_recommend_evaluation,
+    verify_frozen,
+)
 from .extract import EXTRACT_PROMPT_VERSION, run_extract
 from .import_bib import (
     build_bib_from_refs,
@@ -57,7 +65,7 @@ from .recommend import (
     sync_decisions,
 )
 from .scholarly_api import HttpClient, HttpError
-from .storage import atomic_write_text, load_corpus, save_corpus, save_state, write_json
+from .storage import atomic_write_text, canonical_dumps, load_corpus, read_jsonl, save_corpus, save_state, write_json
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -139,6 +147,15 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("export-notes", help="write literature notes and the dashboard into the Obsidian vault")
     p.add_argument("--dataset", metavar="NAME", help="only records with this dataset tag")
+
+    p = sub.add_parser(
+        "eval-recommend",
+        help="Track 1 recommendation experiment: pre-registered held-out papers + Hard Negatives (one LLM call)",
+    )
+    p.add_argument("--hard-negatives", default="data/private/hard_negatives.jsonl", metavar="FILE")
+    p.add_argument("--pre-registration", default="data/private/pre_registration.md", metavar="FILE",
+                   help="must still match its .sha256 (the freeze)")
+    p.add_argument("--context", default="data/sample/sample_my_context.md", metavar="FILE")
 
     p = sub.add_parser("usage", help="summarize LLM calls and tokens from the call log")
     p.add_argument("--date", metavar="YYYY-MM-DD", help="only this day")
@@ -460,6 +477,46 @@ def cmd_export_notes(args: argparse.Namespace, config: Config) -> int:
     return 0
 
 
+def cmd_eval_recommend(args: argparse.Namespace, config: Config) -> int:
+    def resolve(value: str) -> Path:
+        path = Path(value)
+        return path if path.is_absolute() else config.base_dir / path
+
+    pre_reg = resolve(args.pre_registration)
+    sha = verify_frozen(pre_reg, pre_reg.with_suffix(".sha256"))
+    held_out = parse_held_out(pre_reg.read_text(encoding="utf-8"))
+    corpus = [r for r in load_corpus(config.corpus_path) if r.get("dataset") == "kcse_positive"]
+    hard_negatives = read_jsonl(resolve(args.hard_negatives))
+    if not hard_negatives:
+        raise ConfigError(f"no hard negatives in {resolve(args.hard_negatives)}")
+    context = _read_text(resolve(args.context), "research context")
+    interests = load_interests(config.interests_path)
+    now = datetime.now().replace(microsecond=0)
+    date = now.date().isoformat()
+    version = f"{RECOMMEND_PROMPT_VERSION}/{config.prompt_version}"
+
+    pool, _, labels = build_pool(corpus, held_out, hard_negatives)  # validates before any LLM call
+    pool_file = config.reports_dir / f"track1_pool_{date}.jsonl"
+    atomic_write_text(pool_file, "".join(canonical_dumps(row) + "\n" for row in pool))
+    _say(f"pool: {len(held_out)} held-out + {len(hard_negatives)} hard negatives -> {pool_file}")
+
+    result = run_recommend_evaluation(
+        corpus, interests, context, LLMClient(config, replay=args.replay), held_out, hard_negatives,
+        now=now, prompt_version=version,
+    )
+    report = render_eval_report(result, date=date, model=config.model, prompt_version=version, pre_reg_sha=sha)
+    out = config.reports_dir / f"track1_recommend_eval_{date}.md"
+    atomic_write_text(out, report)
+    write_json(out.with_suffix(".json"), {"metrics": result.metrics, "ranking": result.ranking, "labels": result.labels, "notes": result.notes})
+    m = result.metrics
+    _say(f"Top-{m['k']} hits: {m['hits_top_k']}/{m['k']} (chance ~{m['chance_hits_top_k']}); pairwise accuracy {m['pairwise_accuracy']}")
+    for rank, r in enumerate(result.ranking, start=1):
+        lab = labels[r["id"]]
+        _say(f"  {rank:>2}. [{r['score']:>2}] label={lab['label']} {lab['name']}")
+    _say(f"report -> {out}")
+    return 0
+
+
 def cmd_usage(args: argparse.Namespace, config: Config) -> int:
     totals = summarize_calls(config.call_log_path, date=args.date)
     for name, value in totals.items():
@@ -473,6 +530,7 @@ def cmd_usage(args: argparse.Namespace, config: Config) -> int:
 
 
 COMMANDS = {
+    "eval-recommend": cmd_eval_recommend,
     "recommend": cmd_recommend,
     "decide": cmd_decide,
     "sync-decisions": cmd_sync_decisions,
@@ -496,7 +554,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
     try:
         return COMMANDS[args.command](args, load_config(args.config))
-    except (ConfigError, HttpError, PdfError, LLMError, AnalysisError, OSError) as exc:
+    except (ConfigError, HttpError, PdfError, LLMError, AnalysisError, EvalError, OSError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
 

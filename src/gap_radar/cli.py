@@ -8,7 +8,8 @@ from pathlib import Path
 from typing import Sequence
 
 from . import __version__
-from .config import Config, ConfigError, load_config, load_dotenv
+from .config import Config, ConfigError, load_config, load_dotenv, load_interests
+from .extract import EXTRACT_PROMPT_VERSION, run_extract
 from .import_bib import (
     build_bib_from_refs,
     entry_to_record,
@@ -20,7 +21,7 @@ from .import_bib import (
     read_reference_file,
 )
 from .ingest import PdfError, ingest_into_corpus, ingest_pdf
-from .llm_client import LLMError
+from .llm_client import LLMClient, LLMError
 from .scholarly_api import HttpClient, HttpError
 from .storage import load_corpus, save_corpus
 
@@ -61,6 +62,15 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("ingest", help="extract full text and sections from PDFs and attach them to corpus records")
     p.add_argument("--pdf-dir", metavar="DIR", help="PDF folder (default: paths.papers_inbox)")
+
+    p = sub.add_parser(
+        "extract",
+        help="LLM structured extraction (fields from interests.yaml + limitations) with evidence verification",
+    )
+    p.add_argument("--citekey", action="append", metavar="KEY", help="only this record (repeatable)")
+    p.add_argument("--dataset", metavar="NAME", help="only records with this dataset tag")
+    p.add_argument("--limit", type=int, metavar="N", help="extract at most N records in this run")
+    p.add_argument("--force", action="store_true", help="re-extract even if up to date")
     return parser
 
 
@@ -146,7 +156,58 @@ def cmd_ingest(args: argparse.Namespace, config: Config) -> int:
     return 0
 
 
-COMMANDS = {"make-bib": cmd_make_bib, "import-bib": cmd_import_bib, "ingest": cmd_ingest}
+def cmd_extract(args: argparse.Namespace, config: Config) -> int:
+    interests = load_interests(config.interests_path)
+    records = load_corpus(config.corpus_path)
+    if not records:
+        raise ConfigError("The corpus is empty: run import-bib (and ingest) first")
+    wanted = {k.lower() for k in args.citekey or []}
+
+    def selected(record: dict) -> bool:
+        if wanted and record["citekey"].lower() not in wanted:
+            return False
+        return not args.dataset or record.get("dataset") == args.dataset
+
+    llm = LLMClient(config, replay=args.replay)
+    prompt_version = f"{EXTRACT_PROMPT_VERSION}/{config.prompt_version}"
+    done = 0
+
+    def checkpoint(_record: dict) -> None:  # persist progress so an interrupted run loses nothing
+        nonlocal done
+        done += 1
+        if done % 5 == 0:
+            save_corpus(config.corpus_path, records)
+
+    try:
+        stats = run_extract(
+            records, llm, interests,
+            model=config.model, base_dir=config.base_dir, max_chars=config.fallback_chars,
+            prompt_version=prompt_version, selected=selected, force=args.force, limit=args.limit,
+            on_done=checkpoint, progress=_say,
+        )
+    finally:
+        save_corpus(config.corpus_path, records)
+
+    _say(
+        f"extracted {stats.extracted}, already up to date {stats.skipped_done}, "
+        f"no text {stats.skipped_no_text}, failed {len(stats.failed)}"
+    )
+    if stats.limitations_total or stats.values_checked:
+        _say(
+            f"verified: limitations {stats.limitations_verified}/{stats.limitations_total}, "
+            f"mention-checked values {stats.values_verified}/{stats.values_checked}"
+        )
+    if stats.stopped_early:
+        _say(f"stopped early: {stats.stopped_early}")
+    return 1 if stats.failed or stats.stopped_early else 0
+
+
+COMMANDS = {
+    "make-bib": cmd_make_bib,
+    "import-bib": cmd_import_bib,
+    "ingest": cmd_ingest,
+    "extract": cmd_extract,
+}
 
 
 def main(argv: Sequence[str] | None = None) -> int:

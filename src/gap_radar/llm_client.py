@@ -111,8 +111,9 @@ class Backend(Protocol):
 class GeminiBackend:
     """google-genai SDK call. The SDK is imported lazily so replay/tests need neither it nor a key."""
 
-    def __init__(self, api_key: str | None = None):
+    def __init__(self, api_key: str | None = None, timeout_seconds: float = 120.0):
         self._api_key = api_key
+        self._timeout_seconds = timeout_seconds
         self._client: Any = None
 
     def _get_client(self) -> Any:
@@ -122,9 +123,15 @@ class GeminiBackend:
                 raise LLMError("GEMINI_API_KEY is not set (see .env.example)")
             try:
                 from google import genai
+                from google.genai import types
             except ImportError as exc:
                 raise LLMError("google-genai is not installed: pip install google-genai") from exc
-            self._client = genai.Client(api_key=api_key)
+            # One attempt per call: retry/back-off is ours (and counted), not the SDK's hidden loop.
+            options = types.HttpOptions(
+                timeout=int(self._timeout_seconds * 1000),
+                retry_options=types.HttpRetryOptions(attempts=1),
+            )
+            self._client = genai.Client(api_key=api_key, http_options=options)
         return self._client
 
     def __call__(
@@ -193,7 +200,7 @@ class LLMClient:
             raise CacheMissError(key, self._cache.path)
 
         self._check_daily_limit()
-        backend = self._backend or GeminiBackend()
+        backend = self._backend or GeminiBackend(timeout_seconds=self.config.timeout_seconds)
         try:
             text = backend(
                 prompt=normalize_prompt(prompt),

@@ -38,7 +38,7 @@ def test_example_config_loads_and_resolves_paths():
 def test_config_requires_model(tmp_path):
     text = (ROOT / "config.example.yaml").read_text(encoding="utf-8")
     broken = tmp_path / "config.yaml"
-    broken.write_text(text.replace("model: gemini-2.5-flash", "model: ''"), encoding="utf-8")
+    broken.write_text(text.replace("model: gemini-3.6-flash", "model: ''"), encoding="utf-8")
     with pytest.raises(ConfigError, match="llm.model"):
         load_config(broken)
 

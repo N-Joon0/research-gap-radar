@@ -41,11 +41,13 @@ class Config:
     later_days: int
     adapters: dict[str, bool] = field(default_factory=dict)
     fulltext_dir: Path | None = None
+    interests_path: Path | None = None
     http_cache_path: Path | None = None
     contact_email: str | None = None
     min_interval_seconds: float = 1.5
     max_retries: int = 3
     fallback_chars: int = 40000
+    timeout_seconds: float = 120.0
 
     def adapter_enabled(self, name: str) -> bool:
         return bool(self.adapters.get(name, False))
@@ -110,8 +112,10 @@ def load_config(path: str | os.PathLike[str] | None = None) -> Config:
         cooldown_days=_integer(queue, "cooldown_days", minimum=0),
         later_days=_integer(queue, "later_days", minimum=0),
         adapters=dict(adapters_raw),
+        timeout_seconds=_number(llm, "timeout_seconds", default=120.0, minimum=1.0),
         fulltext_dir=_optional_path(paths, "fulltext_dir", base_dir)
         or (base_dir / "data/private/fulltext"),
+        interests_path=_optional_path(paths, "interests_path", base_dir) or (base_dir / "interests.yaml"),
         http_cache_path=_optional_path(paths, "http_cache_path", base_dir)
         or (base_dir / "data/private/http_cache.json"),
         contact_email=email or None,
@@ -136,7 +140,7 @@ RESERVED_FIELD_NAMES = frozenset(
         "id", "citekey", "title", "year", "venue", "origin", "dataset", "source",
         "abstract_missing", "limitations", "schema_version", "extraction_schema_hash",
         "model", "fields", "abstract", "abstract_source", "authors", "doi", "arxiv_id",
-        "text_path", "section_parse",
+        "text_path", "section_parse", "extraction",
     }
 )
 

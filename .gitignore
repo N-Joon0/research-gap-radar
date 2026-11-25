@@ -1,0 +1,41 @@
+# --- Secrets ---
+.env
+.env.*
+!.env.example
+
+# --- Papers (copyright): never commit PDFs ---
+*.pdf
+papers_inbox/*
+!papers_inbox/.gitkeep
+
+# --- Personal research data and notes ---
+data/private/
+my_context.md
+config.yaml
+interests.yaml
+vault/
+*.local.md
+*.local.yaml
+
+# --- Runtime state / caches / call logs ---
+state.json
+llm_cache.json
+llm_calls.jsonl
+corpus.jsonl
+
+# --- Python ---
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+build/
+dist/
+.pytest_cache/
+.coverage
+
+# --- OS / editor ---
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/

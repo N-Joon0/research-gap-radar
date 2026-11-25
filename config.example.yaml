@@ -1,0 +1,37 @@
+# Copy to config.yaml and edit. Relative paths are resolved against this file's directory.
+
+paths:
+  papers_inbox: papers_inbox            # PDFs named <citekey>.pdf (can point to a synced Google Drive folder)
+  obsidian_vault: null                  # e.g. ~/vault ; null disables note output
+  corpus_path: data/private/corpus.jsonl
+  state_path: data/private/state.json
+  cache_path: data/private/llm_cache.json
+  call_log_path: data/private/llm_calls.jsonl
+  fulltext_dir: data/private/fulltext   # extracted PDF text (sections) per citekey
+  http_cache_path: data/private/http_cache.json   # cached Crossref/OpenAlex/arXiv/S2 responses
+  # In --replay mode responses are read from this file instead of cache_path (null = use cache_path)
+  replay_cache_path: data/sample/sample_cache.json
+
+network:
+  contact_email: null                   # sent in the User-Agent for Crossref/OpenAlex "polite pool" (optional)
+  min_interval_seconds: 1.5             # minimum delay between requests to the same host
+  max_retries: 3
+
+ingest:
+  fallback_chars: 40000                 # if section parsing fails, send at most this much body text
+
+llm:
+  provider: gemini
+  # Model names and free-tier limits change over time: check which model is available before running.
+  model: gemini-2.5-flash
+  temperature: 0.0
+  prompt_version: "1"                   # bump when prompts change so cached answers are not reused
+  daily_call_limit: 200                 # live API calls per day (cache hits are free); 0 blocks live calls
+
+queue:
+  cooldown_days: 3
+  later_days: 14
+
+adapters:
+  obsidian: false
+  arxiv_recommend: false

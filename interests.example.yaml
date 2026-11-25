@@ -1,0 +1,49 @@
+# Domain profile (example: Runtime APR). Copy to interests.yaml and edit.
+# Extraction fields are defined here, not in code.
+
+profile:
+  name: "Runtime APR"
+  description: "Automated program repair applied while the program is running (runtime / dynamic patching)."
+
+arxiv_categories: ["cs.SE", "cs.PL"]
+
+topics:
+  - name: "Core APR"
+    weight: 1.0
+    keywords: ["automated program repair", "patch generation", "issue resolving", "SWE-bench"]
+  - name: "Patch Validation & Overfitting"
+    weight: 0.9
+    keywords: ["patch correctness", "overfitting", "patch validation"]
+  - name: "Fault Localization"
+    weight: 0.9
+    keywords: ["fault localization", "root cause analysis"]
+  - name: "Runtime / Dynamic Patching"
+    weight: 0.85
+    keywords: ["hot patching", "live patching", "dynamic software updating"]
+
+extraction_fields:
+  - name: apr_stage
+    type: multi_select              # multi_select | single_select | free_list
+    description: "APR stage the paper addresses"
+    values: [Fault_Localization, Patch_Generation, Patch_Validation, Runtime_Patching, End_to_End]
+    verify: none                    # none | mention (value or alias must appear in the source text)
+    coverage_axis: true             # used as an axis of the gap coverage matrix
+  - name: approach
+    type: multi_select
+    description: "Technical approach"
+    values: [LLM-based, Agentic, Search-based, Template-based, Constraint-based, Hybrid]
+    verify: none
+    coverage_axis: true
+  - name: target_lang
+    type: multi_select
+    description: "Target programming languages"
+    values: [Java, Python, C/C++, Multi-lingual]
+    aliases:
+      "C/C++": ["C", "C++", "C/C++"]
+    verify: mention
+    coverage_axis: true
+  - name: benchmarks
+    type: free_list                 # open vocabulary, extracted from the text
+    description: "Benchmarks / datasets used for evaluation"
+    verify: mention
+    coverage_axis: true

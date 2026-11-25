@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "research-gap-radar"
+version = "0.1.0"
+description = "LLM-assisted literature corpus builder and research gap / novelty analyzer"
+requires-python = ">=3.10"
+dependencies = [
+    "pyyaml>=6.0",
+    "google-genai>=1.0",
+    "pymupdf>=1.24",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0"]
+
+[project.scripts]
+gap-radar = "gap_radar.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]

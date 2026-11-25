@@ -6,6 +6,7 @@ Core, domain-independent parts: `limitations` with verbatim `evidence`, bibliogr
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 from dataclasses import dataclass, field
@@ -13,7 +14,7 @@ from pathlib import Path
 from typing import Any, Callable, Protocol
 
 from .config import ExtractionField, Interests
-from .ingest import clean_text, normalize_for_match, select_text_for_extraction
+from .ingest import build_extraction_text, clean_text, normalize_for_match
 from .llm_client import CacheMissError, DailyLimitExceededError, LLMError
 from .storage import read_json
 
@@ -231,22 +232,44 @@ def verify_limitations(raw: list[Any], source_text: str, stats: Verification) ->
 # ---------------------------------------------------------------------------
 
 
-def source_text_for(record: dict[str, Any], base_dir: Path, *, max_chars: int) -> tuple[str, str, bool] | None:
-    """(text, source_label, used_fallback) for a record, or None if there is nothing to read."""
+@dataclass(frozen=True)
+class SourceText:
+    text: str
+    label: str
+    used_fallback: bool
+    truncated: tuple[str, ...] = ()
+
+    @property
+    def digest(self) -> str:
+        """Hash of the exact text sent to the model; a change means the extraction input changed."""
+        return hashlib.sha256(self.text.encode("utf-8")).hexdigest()
+
+
+def source_text_for(record: dict[str, Any], base_dir: Path, *, max_chars: int) -> SourceText | None:
+    """The text to read for a record, or None if there is nothing to read."""
     if record.get("source") == "full-text" and record.get("text_path"):
         path = Path(record["text_path"])
         fulltext = read_json(path if path.is_absolute() else base_dir / path, default=None)
         if fulltext:
-            text, fallback = select_text_for_extraction(fulltext, max_chars=max_chars)
-            if text.strip():
-                return text, "full-text sections", fallback
+            built = build_extraction_text(fulltext, max_chars=max_chars)
+            if built.text.strip():
+                return SourceText(built.text, "full-text sections", built.used_fallback, built.truncated)
     abstract = (record.get("abstract") or "").strip()
     if abstract and not record.get("abstract_missing"):
-        return f"## ABSTRACT\n{abstract}", "abstract only", False
+        return SourceText(f"## ABSTRACT\n{abstract}", "abstract only", False)
     return None
 
 
-def needs_extraction(record: dict[str, Any], interests: Interests, model: str, prompt_version: str) -> bool:
+def needs_extraction(
+    record: dict[str, Any],
+    interests: Interests,
+    model: str,
+    prompt_version: str,
+    *,
+    input_hash: str | None = None,
+) -> bool:
+    """True unless the stored extraction used the same schema, model, prompt and (when a hash is
+    given) the same input text as would be sent now."""
     ex = record.get("extraction") or {}
     return not (
         ex.get("status") == "ok"
@@ -254,6 +277,7 @@ def needs_extraction(record: dict[str, Any], interests: Interests, model: str, p
         and record.get("model") == model
         and ex.get("prompt_version") == prompt_version
         and ex.get("input") == record.get("source")
+        and (input_hash is None or ex.get("input_hash") == input_hash)
     )
 
 
@@ -272,7 +296,7 @@ def extract_record(
     if material is None:
         record["extraction"] = {"status": "skipped", "reason": "no text (abstract_missing)"}
         return record
-    text, label, fallback = material
+    text, label, fallback = material.text, material.label, material.used_fallback
     prompt = build_prompt(interests, title=record.get("title", ""), source_label=label, text=text)
     answer = llm.generate(
         prompt, system=SYSTEM_PROMPT, json_mode=True, prompt_version=prompt_version
@@ -291,6 +315,8 @@ def extract_record(
         "prompt_version": prompt_version,
         "input": record.get("source"),
         "text_chars": len(text),
+        "input_hash": material.digest,
+        "truncated_sections": list(material.truncated),
         "used_fallback": fallback,
         "fields_rejected": rejected,
         "verification": stats.to_dict(),
@@ -332,9 +358,12 @@ def run_extract(
     for record in records:
         if not selected(record):
             continue
-        if not force and not needs_extraction(record, interests, model, prompt_version):
-            stats.skipped_done += 1
-            continue
+        if not force:
+            material = source_text_for(record, base_dir, max_chars=max_chars)
+            current_hash = material.digest if material else None
+            if not needs_extraction(record, interests, model, prompt_version, input_hash=current_hash):
+                stats.skipped_done += 1
+                continue
         if limit is not None and stats.extracted >= limit:
             break
         key = record.get("citekey", record.get("id", "?"))

@@ -91,14 +91,18 @@ SECTION_PATTERNS: dict[str, str] = {
     "evaluation": (
         r"(?:experimental\s+)?(?:evaluation|experiments?|results?)(?:\s+and\s+(?:discussion|analysis))?"
         r"|empirical\s+(?:evaluation|study)"
+        r"|experiment(?:al)?\s+(?:setups?|settings?|design)"
     ),
     "limitations": (
-        r"limitations?(?:\s+and\s+(?:threats|future\s+work|discussion))?|threats\s+to\s+validity"
-        r"|discussion(?:\s+and\s+limitations?)?"
+        r"(?:limitations?|threats\s+to\s+validity|discussions?)"
+        r"(?:\s*(?:and|&)\s*(?:limitations?|threats\s+to\s+validity|discussions?|future\s+work))*"
     ),
     "conclusion": r"(?:conclusions?|concluding\s+remarks)(?:\s+and\s+future\s+(?:work|directions))?",
 }
 CORE_SECTIONS = ("abstract", "introduction", "evaluation", "limitations", "conclusion")
+# Sections whose parts may be scattered (e.g. "Experiment Setup" ... "Results", several "Discussion"s):
+# every occurrence is appended instead of keeping only the first.
+MERGEABLE_SECTIONS = ("introduction", "evaluation", "limitations", "conclusion")
 
 _NUM_PREFIX = r"^\s*(?:(?:\d+(?:\.\d+)*\.?|[IVX]+\.|[A-Z]\.)\s+)?"
 _KNOWN_HEADINGS = {
@@ -123,13 +127,6 @@ def _heading_kind(line: str) -> str | None:
     return None
 
 
-def _is_boundary(line: str) -> bool:
-    stripped = line.strip()
-    if _heading_kind(stripped):
-        return True
-    return bool(_GENERIC_HEADING.match(stripped)) and not _SUBSECTION.match(stripped)
-
-
 @dataclass
 class ParsedDocument:
     sections: dict[str, str] = field(default_factory=dict)
@@ -146,13 +143,24 @@ class ParsedDocument:
         }
 
 
+def _looks_like_heading_text(line: str) -> bool:
+    stripped = line.strip()
+    return (
+        0 < len(stripped) <= 60
+        and stripped[0].isupper()
+        and not stripped.endswith((".", ",", ";", ":"))
+        and len(stripped.split()) <= 8
+    )
+
+
 def _join_split_headings(lines: list[str]) -> list[str]:
     """Some layouts put the section number and title on separate lines ("1" / "INTRODUCTION")."""
     out: list[str] = []
     i = 0
     while i < len(lines):
-        if re.fullmatch(r"\s*(?:\d+\.?|[IVX]{1,5}\.)\s*", lines[i]) and i + 1 < len(lines) and _heading_kind(
-            lines[i + 1]
+        is_number = re.fullmatch(r"\s*(?:\d{1,2}\.?|[IVX]{1,5}\.)\s*", lines[i])
+        if is_number and i + 1 < len(lines) and (
+            _heading_kind(lines[i + 1]) or _looks_like_heading_text(lines[i + 1])
         ):
             out.append(f"{lines[i].strip()} {lines[i + 1].strip()}")
             i += 2
@@ -160,6 +168,28 @@ def _join_split_headings(lines: list[str]) -> list[str]:
             out.append(lines[i])
             i += 1
     return out
+
+
+def _boundary_flags(lines: list[str], kinds: list[str | None], end: int) -> list[bool]:
+    """Which lines end the current section. Known headings always do. A numbered line counts as a
+    top-level heading only if its number follows the previous top-level number (+1 or +2), which keeps
+    table rows such as "50 Number of bugs" or "9 Closure" from being mistaken for section titles."""
+    flags = [False] * len(lines)
+    last = 0
+    for i in range(min(end, len(lines))):
+        stripped = lines[i].strip()
+        top_level = re.match(r"^(\d{1,2})\.?\s", stripped)
+        if kinds[i]:
+            flags[i] = True
+            if top_level and not _SUBSECTION.match(stripped):
+                last = int(top_level.group(1))
+        elif _GENERIC_HEADING.match(stripped) and not _SUBSECTION.match(stripped):
+            if not top_level:  # roman numeral headings are not sequence-checked
+                flags[i] = True
+            elif last < int(top_level.group(1)) <= last + 2:
+                flags[i] = True
+                last = int(top_level.group(1))
+    return flags
 
 
 def split_sections(text: str, *, max_section_chars: int = 30000) -> ParsedDocument:
@@ -175,18 +205,20 @@ def split_sections(text: str, *, max_section_chars: int = 30000) -> ParsedDocume
             break
     end = ref_idx if ref_idx is not None else len(lines)
     body = "\n".join(lines[:end]).strip()
+    boundary = _boundary_flags(lines, kinds, end)
 
     sections: dict[str, str] = {}
     idx = 0
     while idx < end:
         kind = kinds[idx]
-        if kind and kind != "references" and kind not in sections:
+        if kind and kind != "references" and (kind not in sections or kind in MERGEABLE_SECTIONS):
             j = idx + 1
-            while j < end and not _is_boundary(lines[j]):
+            while j < end and not boundary[j]:
                 j += 1
             content = "\n".join(lines[idx + 1 : j]).strip()
             if content:
-                sections[kind] = content[:max_section_chars]
+                merged = f"{sections[kind]}\n\n{content}" if kind in sections else content
+                sections[kind] = merged[:max_section_chars]
             idx = j
         else:
             idx += 1
@@ -259,19 +291,94 @@ def ingest_pdf(path: str | Path) -> IngestedPdf:
     )
 
 
+TRUNCATION_MARK = "\n[... truncated ...]"
+# Always kept whole (they hold what the authors admit and conclude); only if they alone exceed the
+# budget are they cut. The remaining budget is shared by the shrinkable sections below.
+PROTECTED_SECTIONS = ("abstract", "limitations", "conclusion")
+SHRINKABLE_SECTIONS = ("introduction", "evaluation")
+
+
+@dataclass(frozen=True)
+class ExtractionText:
+    text: str
+    used_fallback: bool
+    truncated: tuple[str, ...] = ()
+
+
+def _section_block(name: str, content: str) -> str:
+    return f"## {name.upper()}\n{content}"
+
+
+def _shrink(content: str, budget: int) -> str:
+    if len(content) <= budget:
+        return content
+    keep = max(0, budget - len(TRUNCATION_MARK))
+    return content[:keep].rstrip() + TRUNCATION_MARK
+
+
+def _allocate(lengths: dict[str, int], total: int) -> dict[str, int]:
+    """Equal shares of `total`; a section shorter than its share keeps its length and the unused
+    part is redistributed to the longer ones."""
+    alloc: dict[str, int] = {}
+    remaining = dict(lengths)
+    budget = max(0, total)
+    while remaining:
+        share = budget // len(remaining)
+        small = {k: v for k, v in remaining.items() if v <= share}
+        if not small:
+            alloc.update({k: share for k in remaining})
+            break
+        for key, length in small.items():
+            alloc[key] = length
+            budget -= length
+            del remaining[key]
+    return alloc
+
+
+def build_extraction_text(fulltext: dict[str, Any], *, max_chars: int) -> ExtractionText:
+    """Text sent to the model for one paper, within max_chars.
+
+    Protected sections (abstract, limitations, conclusion) are included whole. The leftover budget is
+    shared by introduction and evaluation (equal shares; a short one frees budget for the other) and
+    only those two are cut, from their end, when they do not fit. Only if the protected sections alone
+    exceed the budget are they shortened too. If section parsing failed, the truncated body
+    (references excluded) is used instead."""
+    if fulltext.get("section_parse") == "failed":
+        return ExtractionText(str(fulltext.get("body", ""))[:max_chars], True)
+    sections: dict[str, str] = fulltext.get("sections", {})
+    present = [n for n in CORE_SECTIONS if sections.get(n, "").strip()]
+    fixed = {n: len(_section_block(n, "")) + 2 for n in present}  # "## NAME\n" plus the "\n\n" separator
+    protected = {n: len(sections[n]) for n in present if n in PROTECTED_SECTIONS}
+    shrinkable = {n: len(sections[n]) for n in present if n in SHRINKABLE_SECTIONS}
+
+    room = max_chars - sum(fixed.values())
+    if sum(protected.values()) <= room:
+        alloc = dict(protected)
+        alloc.update(_allocate(shrinkable, room - sum(protected.values())))
+    else:
+        alloc = _allocate(protected, room)
+        alloc.update({n: 0 for n in shrinkable})
+
+    parts: list[str] = []
+    truncated: list[str] = []
+    for name in present:
+        content, limit = sections[name], alloc[name]
+        if len(content) > limit:
+            if limit < len(TRUNCATION_MARK) + 50:  # no meaningful room left: leave the section out
+                truncated.append(name)
+                continue
+            content = _shrink(content, limit)
+            truncated.append(name)
+        parts.append(_section_block(name, content))
+    return ExtractionText("\n\n".join(parts), False, tuple(truncated))
+
+
 def select_text_for_extraction(
     fulltext: dict[str, Any], *, max_chars: int, sections: tuple[str, ...] = CORE_SECTIONS
 ) -> tuple[str, bool]:
-    """Return (text, used_fallback). Concatenates the core sections; if section parsing failed
-    it falls back to the truncated body (references excluded)."""
-    if fulltext.get("section_parse") == "failed":
-        return str(fulltext.get("body", ""))[:max_chars], True
-    parts = [
-        f"## {name.upper()}\n{fulltext['sections'][name]}"
-        for name in sections
-        if name in fulltext.get("sections", {})
-    ]
-    return "\n\n".join(parts)[:max_chars], False
+    """Return (text, used_fallback); see build_extraction_text."""
+    built = build_extraction_text(fulltext, max_chars=max_chars)
+    return built.text, built.used_fallback
 
 
 # ---------------------------------------------------------------------------

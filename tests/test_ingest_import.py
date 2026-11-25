@@ -16,7 +16,14 @@ from gap_radar.import_bib import (
     parse_reference,
     plain,
 )
-from gap_radar.ingest import clean_text, normalize_for_match, select_text_for_extraction, split_sections
+from gap_radar.ingest import (
+    TRUNCATION_MARK,
+    build_extraction_text,
+    clean_text,
+    normalize_for_match,
+    select_text_for_extraction,
+    split_sections,
+)
 from gap_radar.scholarly_api import HttpClient, HttpError, OfflineMiss, title_similarity
 
 # --- ingest ------------------------------------------------------------------
@@ -70,6 +77,80 @@ def test_subsections_do_not_close_their_parent_section():
 def test_heading_number_on_separate_line_is_joined():
     doc = split_sections("Abstract\nText.\n1\nINTRODUCTION\nHello.\n2 Method\nM\n")
     assert doc.sections["introduction"] == "Hello."
+
+
+def test_experiment_setup_and_discussions_and_threats_headings_are_recognized():
+    paper = (
+        "Abstract\nA text.\n1 Introduction\nIntro text.\n"
+        "4 EXPERIMENT SETUP\nWe implemented it for Java.\n"
+        "5 EXPERIMENTAL RESULTS\nIt works.\n"
+        "6 Discussions and threats to validity\nOnly small programs were used.\n"
+        "7 Conclusion\nDone.\nReferences\n[1] x\n"
+    )
+    doc = split_sections(paper)
+    assert "Java" in doc.sections["evaluation"] and "It works." in doc.sections["evaluation"]  # parts merged
+    assert doc.sections["limitations"] == "Only small programs were used."
+
+
+def test_repeated_discussion_headings_are_merged_into_limitations():
+    doc = split_sections(
+        "1 Introduction\nIntro text.\n5 Discussion\nFirst.\n6 Results\nR.\n7 Limitations\nSecond.\n8 Conclusion\nC.\n"
+    )
+    assert doc.sections["limitations"] == "First.\n\nSecond."
+
+
+def test_table_rows_that_look_like_numbered_headings_do_not_cut_a_section():
+    paper = (
+        "1 Introduction\nIntro text.\n2 Background\nB.\n3 Evaluation\nWe ran everything.\n"
+        "50 Number of bugs triggered\n9 Closure\n26 Lang\nMore results after the table.\n"
+        "4 Discussion\nLimits.\n5 Conclusion\nDone.\n"
+    )
+    doc = split_sections(paper)
+    assert "More results after the table." in doc.sections["evaluation"]
+    assert doc.sections["limitations"] == "Limits."
+    # a heading that follows the previous number is still recognized
+    assert split_sections("1 Introduction\nI text.\n2 Method\nM.\n3 Evaluation\nE.\n").sections["introduction"] == "I text."
+
+
+def test_number_and_generic_title_on_separate_lines_close_the_previous_section():
+    doc = split_sections("Abstract\nA.\n1\nINTRODUCTION\nIntro text.\n2\nBackground\nOther text.\n3 Evaluation\nE.\n4 Conclusion\nC.\n")
+    assert doc.sections["introduction"] == "Intro text."  # "2 / Background" ends the introduction
+
+
+def _paper(intro=0, evaluation=0, limitations=0, conclusion=0):
+    sections = {"abstract": "A" * 100}
+    for name, n in (("introduction", intro), ("evaluation", evaluation), ("limitations", limitations), ("conclusion", conclusion)):
+        if n:
+            sections[name] = name[0] * n
+    return {"section_parse": "ok", "sections": sections, "body": ""}
+
+
+def test_budget_keeps_limitations_and_conclusion_whole_and_cuts_intro_and_evaluation():
+    built = build_extraction_text(_paper(intro=30000, evaluation=30000, limitations=12000, conclusion=2500), max_chars=40000)
+    assert len(built.text) <= 40000
+    assert "l" * 12000 in built.text and "c" * 2500 in built.text  # protected sections intact
+    assert set(built.truncated) == {"introduction", "evaluation"} and built.text.count(TRUNCATION_MARK) == 2
+    intro_len, eval_len = built.text.count("i"), built.text.count("e")
+    assert abs(intro_len - eval_len) < 300  # equal shares of the leftover budget
+
+
+def test_short_section_frees_its_share_for_the_other_and_nothing_is_cut_when_it_fits():
+    built = build_extraction_text(_paper(intro=500, evaluation=30000, limitations=1000, conclusion=500), max_chars=20000)
+    assert "i" * 500 in built.text and built.truncated == ("evaluation",)
+    fits = build_extraction_text(_paper(intro=500, evaluation=500, limitations=500, conclusion=500), max_chars=20000)
+    assert fits.truncated == () and TRUNCATION_MARK not in fits.text
+
+
+def test_protected_sections_are_shortened_only_when_they_alone_exceed_the_budget():
+    built = build_extraction_text(_paper(intro=5000, evaluation=5000, limitations=30000, conclusion=30000), max_chars=10000)
+    assert len(built.text) <= 10000
+    assert "introduction" in built.truncated and "evaluation" in built.truncated  # dropped entirely, no room
+    assert "## LIMITATIONS" in built.text and "## CONCLUSION" in built.text
+
+
+def test_failed_parse_falls_back_to_truncated_body():
+    built = build_extraction_text({"section_parse": "failed", "sections": {}, "body": "x" * 100}, max_chars=10)
+    assert built.used_fallback and built.text == "x" * 10
 
 
 def test_split_sections_failed_uses_body_fallback():

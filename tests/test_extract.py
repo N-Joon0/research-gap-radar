@@ -152,6 +152,26 @@ def test_parse_response_accepts_code_fences_and_rejects_garbage():
             parse_response(bad)
 
 
+def test_changed_input_text_triggers_reextraction_of_only_that_record(tmp_path):
+    def fulltext(name, limitations):
+        (tmp_path / f"{name}.json").write_text(
+            json.dumps({"section_parse": "ok", "sections": {"abstract": "A.", "limitations": limitations}, "body": ""}),
+            encoding="utf-8",
+        )
+        return make_record(citekey=name, source="full-text", text_path=f"{name}.json")
+
+    a, b = fulltext("a", "Short."), fulltext("b", "Short.")
+    llm = FakeLLM(GOOD_ANSWER)
+    kw = dict(model="m", base_dir=tmp_path, max_chars=1000, prompt_version="p1")
+    assert run_extract([a, b], llm, BIO, **kw).extracted == 2 and llm.calls == 2
+    assert a["extraction"]["input_hash"] and a["extraction"]["truncated_sections"] == []
+
+    assert run_extract([a, b], llm, BIO, **kw).skipped_done == 2 and llm.calls == 2  # unchanged input
+    fulltext("b", "A new, longer limitations section after re-parsing.")  # only b's parsed text changes
+    stats = run_extract([a, b], llm, BIO, **kw)
+    assert stats.extracted == 1 and stats.skipped_done == 1 and llm.calls == 3
+
+
 def test_up_to_date_records_are_skipped_but_changes_trigger_reextraction(tmp_path):
     record = make_record()
     llm = FakeLLM(GOOD_ANSWER)

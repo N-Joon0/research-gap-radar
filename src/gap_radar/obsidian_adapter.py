@@ -147,8 +147,7 @@ def literature_block(record: dict[str, Any], interests: Interests) -> str:
     lines = [
         f"# {record.get('title', record['citekey'])}",
         "",
-        _inline("citekey", record["citekey"]),
-        _inline("year", record.get("year") or ""),
+        # citekey, title and year live in the frontmatter (Dataview reads those too): no duplicates here
         _inline("venue", record.get("venue") or ""),
         _inline("dataset", record.get("dataset") or ""),
         _inline("source", record.get("source") or ""),

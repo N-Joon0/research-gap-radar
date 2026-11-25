@@ -97,6 +97,7 @@ def test_literature_note_uses_inline_fields_from_the_profile_and_keeps_user_edit
     assert status == CREATED and path == tmp_path / "10_Literature" / "smith2020coral.md"
     text = path.read_text(encoding="utf-8")
     assert "habitat:: Reef" in text and "species:: Acropora, Porites" in text  # fields come from interests, not code
+    assert "citekey::" not in text and "year::" not in text  # these are frontmatter keys already
     assert "(verified, LIMITATIONS)" in text and "UNVERIFIED quote" in text
     assert parse_frontmatter(text) == {"citekey": "smith2020coral", "title": "Coral: A Study", "year": 2020, "status": "unread", "rating": 0}
 

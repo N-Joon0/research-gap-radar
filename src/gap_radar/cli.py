@@ -34,8 +34,30 @@ from .import_bib import (
 )
 from .ingest import PdfError, ingest_into_corpus, ingest_pdf
 from .llm_client import LLMClient, LLMError, estimate_cost, summarize_calls
+from .obsidian_adapter import (
+    LITERATURE_DIR,
+    write_dashboard,
+    write_literature_note,
+    write_recommendation_note,
+    write_report_note,
+)
+from .recommend import (
+    DECISIONS,
+    REASON_TAGS,
+    RECOMMEND_PROMPT_VERSION,
+    DecisionError,
+    apply_decision,
+    empty_state,
+    fetch_arxiv_candidates,
+    load_pool,
+    load_queue_state,
+    make_citekey,
+    paper_to_record,
+    run_recommend,
+    sync_decisions,
+)
 from .scholarly_api import HttpClient, HttpError
-from .storage import atomic_write_text, load_corpus, save_corpus
+from .storage import atomic_write_text, load_corpus, save_corpus, save_state, write_json
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -97,6 +119,26 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--top", type=int, default=8, metavar="N", help="papers to rank (default 8)")
     p.add_argument("--max-candidates", type=int, default=60, metavar="N", help="papers sent to the model (default 60)")
     p.add_argument("--out", metavar="FILE", help="report path (default: <reports_dir>/novelty_<date>.md)")
+
+    p = sub.add_parser(
+        "recommend",
+        help="recommend ONE new paper (WIP=1: nothing happens while a recommendation awaits your decision)",
+    )
+    p.add_argument("--now", action="store_true", help="ignore the cooldown (a pending recommendation still blocks)")
+    p.add_argument("--pool", metavar="FILE", help="evaluation mode: rank the candidates of this JSONL file; the real state is never read or written")
+    p.add_argument("--context", metavar="FILE", help="research context (default: paths.context_path)")
+    p.add_argument("--max-candidates", type=int, default=12, metavar="N", help="candidates sent to the model (default 12)")
+    p.add_argument("--out", metavar="FILE", help="--pool only: where to write the ranking JSON")
+
+    p = sub.add_parser("decide", help="decide on the pending recommendation")
+    p.add_argument("id", metavar="ID", help="recommendation id (rec-YYYYMMDD-N) or paper id")
+    p.add_argument("decision", choices=DECISIONS)
+    p.add_argument("--reason", choices=REASON_TAGS, help="why (used as feedback for later recommendations)")
+
+    sub.add_parser("sync-decisions", help="apply decisions you edited in recommendation notes (frontmatter)")
+
+    p = sub.add_parser("export-notes", help="write literature notes and the dashboard into the Obsidian vault")
+    p.add_argument("--dataset", metavar="NAME", help="only records with this dataset tag")
 
     p = sub.add_parser("usage", help="summarize LLM calls and tokens from the call log")
     p.add_argument("--date", metavar="YYYY-MM-DD", help="only this day")
@@ -261,6 +303,7 @@ def cmd_gap(args: argparse.Namespace, config: Config) -> int:
     out = _report_path(args, config, "gap")
     atomic_write_text(out, report)
     _say(f"{len(result.hypotheses)} hypotheses, {len(result.clusters)} clusters -> {out}")
+    _mirror_report(config, out, kind="gap-report", date=datetime.now().date().isoformat())
     for note in result.notes:
         _say(f"note: {note}")
     return 0
@@ -291,8 +334,129 @@ def cmd_novelty(args: argparse.Namespace, config: Config) -> int:
     out = _report_path(args, config, "novelty")
     atomic_write_text(out, report)
     _say(f"ranked {len(result.ranking)} papers (confidence: {result.assessment.get('confidence')}) -> {out}")
+    _mirror_report(config, out, kind="novelty-report", date=datetime.now().date().isoformat())
     for note in result.notes:
         _say(f"note: {note}")
+    return 0
+
+
+def _vault_root(config: Config) -> Path:
+    """The configured Obsidian vault, or a local folder with the same layout (notes are plain Markdown)."""
+    return config.obsidian_vault or config.base_dir / "data/private/vault"
+
+
+def _mirror_report(config: Config, out: Path, *, kind: str, date: str) -> None:
+    if config.adapter_enabled("obsidian") and config.obsidian_vault:
+        path, status = write_report_note(config.obsidian_vault, out.stem, out.read_text(encoding="utf-8"), kind=kind, date=date)
+        _say(f"vault note {status}: {path}")
+
+
+def cmd_recommend(args: argparse.Namespace, config: Config) -> int:
+    interests = load_interests(config.interests_path)
+    corpus = load_corpus(config.corpus_path)
+    context = _read_text(Path(args.context) if args.context else config.context_path, "research context")
+    now = datetime.now().replace(microsecond=0)
+    llm = LLMClient(config, replay=args.replay)
+    version = f"{RECOMMEND_PROMPT_VERSION}/{config.prompt_version}"
+
+    if args.pool:  # evaluation: isolated, temporary state; nothing about the real queue is touched
+        pool = load_pool(args.pool)
+        outcome = run_recommend(
+            state=empty_state(), corpus=corpus, interests=interests, context=context, llm=llm,
+            fetch=lambda: pool, now=now, cooldown_days=config.cooldown_days, later_days=config.later_days,
+            pool_mode=True, max_candidates=args.max_candidates, prompt_version=version,
+        )
+        out = Path(args.out) if args.out else config.reports_dir / f"pool_ranking_{now.date().isoformat()}.json"
+        write_json(out, {"model": config.model, "prompt_version": version, "ranking": outcome.ranking, "notes": outcome.notes})
+        _say(f"{outcome.message} -> {out}")
+        for i, r in enumerate(outcome.ranking[:10], start=1):
+            _say(f"  {i:>2}. [{r['score']}] {r['id']}")
+        return 0
+
+    http = HttpClient(
+        cache_path=config.http_cache_path, contact_email=config.contact_email,
+        min_interval=max(config.min_interval_seconds, 3.0), max_retries=config.max_retries, offline=args.replay,
+    )
+
+    def fetch() -> list[dict]:
+        if not config.adapter_enabled("arxiv_recommend"):
+            raise ConfigError("arXiv recommendations are off: set adapters.arxiv_recommend: true in config.yaml, or use --pool FILE")
+        return fetch_arxiv_candidates(http, interests)
+
+    state = load_queue_state(config.state_path)
+    outcome = run_recommend(
+        state=state, corpus=corpus, interests=interests, context=context, llm=llm, fetch=fetch, now=now,
+        cooldown_days=config.cooldown_days, later_days=config.later_days, force_now=args.now,
+        max_candidates=args.max_candidates, prompt_version=version,
+    )
+    _say(outcome.message)
+    for note in outcome.notes:
+        _say(f"note: {note}")
+    if outcome.recommendation:
+        path = write_recommendation_note(_vault_root(config), outcome.recommendation, date=now.date().isoformat())
+        outcome.recommendation["note_path"] = str(path)
+        save_state(config.state_path, state)
+        _say(f"decision note: {path}\nsummary: {outcome.recommendation['summary']}")
+    return 0
+
+
+def _apply_added_paper(config: Config, paper: dict) -> str:
+    """`add`: put the paper into the corpus (abstract only); the PDF stays your manual step."""
+    corpus = load_corpus(config.corpus_path)
+    citekey = make_citekey(paper, {r["citekey"] for r in corpus})
+    merged, stats = merge_records(corpus, [paper_to_record(paper, citekey)])
+    save_corpus(config.corpus_path, merged)
+    if stats.duplicates:
+        return f"{paper['title']!r} is already in the corpus"
+    return (
+        f"added to the corpus as {citekey}. If you can get the PDF legitimately, save it as "
+        f"{config.papers_inbox / (citekey + '.pdf')} and run `gap-radar ingest` then `gap-radar extract`."
+    )
+
+
+def cmd_decide(args: argparse.Namespace, config: Config) -> int:
+    state = load_queue_state(config.state_path)
+    try:
+        entry = apply_decision(
+            state, args.id, args.decision, args.reason, datetime.now().replace(microsecond=0), later_days=config.later_days
+        )
+    except DecisionError as exc:
+        raise ConfigError(str(exc)) from exc
+    save_state(config.state_path, state)
+    _say(f"recorded {args.decision} for {entry['paper_id']}")
+    if args.decision == "add":
+        _say(_apply_added_paper(config, entry["paper"]))
+    return 0
+
+
+def cmd_sync_decisions(args: argparse.Namespace, config: Config) -> int:
+    state = load_queue_state(config.state_path)
+    result = sync_decisions(state, _vault_root(config), datetime.now().replace(microsecond=0), later_days=config.later_days)
+    save_state(config.state_path, state)
+    for entry in result.applied:
+        _say(f"applied {entry['decision']} for {entry['paper_id']}")
+        if entry["decision"] == "add":
+            _say(_apply_added_paper(config, entry["paper"]))
+    _say(f"{len(result.applied)} decision(s) applied, {len(result.stale)} note(s) already decided")
+    for warning in result.warnings:
+        _say(f"warning: {warning}")
+    return 0
+
+
+def cmd_export_notes(args: argparse.Namespace, config: Config) -> int:
+    interests = load_interests(config.interests_path)
+    vault = _vault_root(config)
+    counts: dict[str, int] = {}
+    for record in load_corpus(config.corpus_path):
+        if args.dataset and record.get("dataset") != args.dataset:
+            continue
+        path, status = write_literature_note(vault, record, interests)
+        counts[status] = counts.get(status, 0) + 1
+        if status.startswith("skipped"):
+            _say(f"warning: {path.name} exists without gap-radar markers; left untouched")
+    _, dash = write_dashboard(vault, interests)
+    _say(f"literature notes in {vault / LITERATURE_DIR}: " + ", ".join(f"{k}={v}" for k, v in sorted(counts.items())))
+    _say(f"dashboard {dash}")
     return 0
 
 
@@ -309,6 +473,10 @@ def cmd_usage(args: argparse.Namespace, config: Config) -> int:
 
 
 COMMANDS = {
+    "recommend": cmd_recommend,
+    "decide": cmd_decide,
+    "sync-decisions": cmd_sync_decisions,
+    "export-notes": cmd_export_notes,
     "gap": cmd_gap,
     "novelty": cmd_novelty,
     "usage": cmd_usage,

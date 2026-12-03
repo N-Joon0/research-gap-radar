@@ -9,13 +9,16 @@ text, every citation id is checked against the corpus, and extracted values can 
 source. The domain (what to extract, which fields span the gap matrix) lives in `interests.yaml`, not in code.
 
 ```
-PDFs / .bib ──import-bib/ingest──▶ corpus.jsonl ──extract──▶ fields + verified limitations
-                                                                 │
-                         ┌──────────── gap ◀─────────────────────┤
- my_context.md ──────────┤                                       │
-                         └──────────── novelty ◀─────────────────┘
- arXiv / pool ──recommend (one paper, WIP=1)──▶ decide ──▶ corpus        export-notes ──▶ Obsidian
+Zotero .bib / PDFs ──import-bib/ingest──▶ corpus.jsonl ──extract──▶ fields + verified limitations
+                                                                          │
+                         ┌──────────── gap ◀──────────────────────────────┤
+ my_context.md ──────────┤                                                │
+                         └──────────── novelty ◀──────────────────────────┘
+ arXiv / pool ──recommend (one paper, WIP=1)──▶ decide ──▶ corpus        export-notes ──▶ Obsidian vault
 ```
+
+Zotero and Obsidian are connected through plain files only (a Better BibTeX `.bib` export in, Markdown notes
+out); no Zotero or Obsidian API is used, so the core CLI also runs without either of them.
 
 ## Install
 
@@ -32,12 +35,24 @@ pip install -e ".[dev]"
 generalized research context) and the recorded model answers. No key and no network are needed:
 
 ```bash
-gap-radar --config data/sample/config.sample.yaml --replay gap --dataset sample
-gap-radar --config data/sample/config.sample.yaml --replay novelty --dataset sample
+gap-radar --config data/sample/config.sample.yaml --replay gap
+gap-radar --config data/sample/config.sample.yaml --replay novelty
 gap-radar --config data/sample/config.sample.yaml --replay recommend --pool data/sample/sample_pool.jsonl
 ```
 
-Reports are written to `data/sample/out/reports/`. In `--replay` mode the LLM is never called; a request that
+Expected output (the date in the file names is the day you run it):
+
+```
+3 hypotheses, 3 clusters -> .../data/sample/out/reports/gap_YYYY-MM-DD.md
+ranked 6 papers (confidence: high) -> .../data/sample/out/reports/novelty_YYYY-MM-DD.md
+Ranked 6 pool candidates. -> .../data/sample/out/reports/pool_ranking_YYYY-MM-DD.json
+   1. [8] doi:10.1109/tifs.2025.3618407
+   ...
+```
+
+`gap` and `novelty` print only the report path: open the Markdown file to read the hypotheses, verified quotes
+and rankings. Reports are written to `data/sample/out/reports/`. `--dataset sample` is optional here (the sample
+corpus is a single dataset). In `--replay` mode the LLM is never called; a request that
 is not in `data/sample/sample_cache.json` aborts with an error. Replay reproduces the **pipeline** (prompt
 building, parsing, verification, report rendering), not the model: a live run may answer differently.
 
@@ -48,13 +63,41 @@ cp config.example.yaml config.yaml        # paths, model, daily call limit
 cp interests.example.yaml interests.yaml  # your domain: topics + extraction_fields
 cp .env.example .env                      # set GEMINI_API_KEY (never committed)
 # write my_context.md: your research direction and "## Ideas in progress" (never committed)
+```
 
+Create a Gemini API key in [Google AI Studio](https://aistudio.google.com/apikey) and put it in `.env`. Check the
+model name and your tier's daily quota in `config.yaml` (`llm.model`, `llm.daily_call_limit`) before a live run.
+
+```bash
 gap-radar import-bib refs.bib --dataset mine   # corpus + abstracts from Crossref/OpenAlex/arXiv
 gap-radar ingest                               # PDFs in papers_inbox/<citekey>.pdf -> sections
 gap-radar extract                              # fields + limitations with evidence checks
 gap-radar gap --dataset mine
 gap-radar novelty --dataset mine               # default idea: "Ideas in progress" of my_context.md
 ```
+
+## Zotero and Obsidian workflow
+
+1. **Zotero → CLI.** Export your collection from Zotero with the *Better BibTeX* plugin as `refs.bib` and run
+   `gap-radar import-bib refs.bib`. Name the PDFs `<citekey>.pdf` (the citekey from the `.bib`) and put them in
+   `papers_inbox/` (it can be a locally synced cloud-drive folder), then run `gap-radar ingest`.
+2. **CLI → Obsidian.** Install the [Dataview](https://blacksmithgu.github.io/obsidian-dataview/) community
+   plugin in your vault and turn off Restricted mode. In `config.yaml` set the vault path and enable the adapter:
+
+   ```yaml
+   paths:
+     obsidian_vault: ~/vault
+   adapters:
+     obsidian: true
+   ```
+
+   Then run `gap-radar export-notes`. It writes one note per paper to `10_Literature/<citekey>.md` (fields as
+   Dataview inline fields, limitations with their verification status) and `00_Dashboard.md` (a Dataview
+   literature matrix whose columns follow `extraction_fields`). With the adapter enabled, `gap` and `novelty`
+   also copy their reports to `reports/` in the vault, and `recommend` writes decision notes to `00_Inbox/`.
+   If `obsidian_vault` is not set, `export-notes` writes the same layout to `data/private/vault/`.
+3. **Your notes are safe.** Only the block between `<!-- gap-radar:start -->` and `<!-- gap-radar:end -->` is
+   rewritten on re-export. Write your own notes below it (for example under `## My Thoughts`).
 
 ## Commands
 
@@ -90,6 +133,22 @@ Global flags: `--config PATH`, `--replay`.
   hypothesis follows from it: hypotheses remain LLM-generated and need a human judgment.
 - **Pre-registered evaluation.** `data/private/pre_registration.sha256` records the hash of the experiment
   design that was frozen before any experiment ran.
+
+## Evaluation summary
+
+A retrospective evaluation on the 35 references of my earlier Runtime APR paper (pre-registered, one rater, one
+run each; details and caveats are in the technical report and `DECISION.md`):
+
+| check | result |
+|---|---|
+| limitation quotes verified verbatim (after the section-truncation fix) | 134 / 138 (97.1%) |
+| recommendation filter: held-out papers in the top 5 (14 hard negatives) | 5 / 5 |
+| gap hypotheses matching a pre-registered gap (G1-G5) | tool 1/5, titles-only chatbots 4/5 |
+| extraction cost | about 0.016 USD per paper |
+
+The tool did not rediscover the paradigm-level gaps that a chatbot given only titles produced, but its
+hypotheses carry verified quotes that can be checked, while the chatbot baseline made citation and
+classification errors (for example, a benchmark treated as a repair tool).
 
 ## License
 
